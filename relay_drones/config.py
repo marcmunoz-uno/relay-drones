@@ -54,7 +54,18 @@ HANDOFF_STATE = _env_path(
     ROOT / ".state",
 ) / "claude_budget.json"
 
-# ─── OpenRouter advisor pool ──────────────────────────────────────────────
+# ─── Advisor pool ─────────────────────────────────────────────────────────
+# Primary advisor model, hit first via the native DeepSeek API using
+# DEEPSEEK_API_KEY. The v4-flash-0731 checkpoint is served on the native API
+# as plain `deepseek-v4-flash` (the pinned `-0731` slug is OpenRouter naming).
+DEEPSEEK_MODEL = os.environ.get(
+    "RELAY_DRONES_DEEPSEEK_MODEL", "deepseek-v4-flash"
+)
+
+# OpenRouter fallback chain used when the DeepSeek primary is rate-limited,
+# out of credit, or unreachable. gpt-4o-mini is the first fallback (paid
+# safety net); remove OPENROUTER_DEFAULT_MODEL from ROLES if you don't want
+# it anywhere in the chain.
 OPENROUTER_DEFAULT_MODEL = os.environ.get(
     "RELAY_DRONES_OPENROUTER_PRIMARY",
     "openai/gpt-4o-mini",
@@ -83,7 +94,11 @@ TRIAGE_WORKERS_ROLE = "triage_workers"
 ROLES = {
     TRIAGE_WORKERS_ROLE: {
         "provider": "openrouter",
-        "model": [OPENROUTER_DEFAULT_MODEL, *OPENROUTER_FALLBACKS],
+        "model": [
+            f"deepseek:{DEEPSEEK_MODEL}",
+            OPENROUTER_DEFAULT_MODEL,
+            *OPENROUTER_FALLBACKS,
+        ],
         "label": "relay-drones-triage-workers",
         "description": (
             "General-purpose autonomous advisor: research, code, proposals, "
@@ -137,3 +152,18 @@ CLAUDE_ACTION_ALLOWLIST = {
 POLL_INTERVAL = int(os.environ.get("WORKER_POLL_INTERVAL", "30"))
 MAX_PROMPT = int(os.environ.get("WORKER_MAX_PROMPT", "12000"))
 ASK_TIMEOUT = int(os.environ.get("WORKER_ASK_TIMEOUT", "600"))
+
+# ─── Agent Memory Bus ─────────────────────────────────────────────────────
+# The shared coordination layer (127.0.0.1:8100) used by OpenClaw, Hermes,
+# Claude, and Codex handoff workers. Lets relay-drones register as a live
+# agent, exchange messages, and delegate / receive handoffs.
+BUS_MEM = os.environ.get("RELAY_DRONES_BUS_MEM", "http://127.0.0.1:8100")
+BUS_AGENT_ID = os.environ.get("RELAY_DRONES_BUS_AGENT_ID", "relay-drones")
+BUS_AGENT_TYPE = os.environ.get("RELAY_DRONES_BUS_AGENT_TYPE", "relay_drones")
+# Handoff target name on the bus. The registry id can be anything; handoff
+# targets must match the bus's naming convention (like `claude_code`).
+BUS_TARGET_AGENT = os.environ.get("RELAY_DRONES_BUS_TARGET_AGENT", "relay_drones")
+BUS_POLL_INTERVAL = int(os.environ.get("RELAY_DRONES_BUS_POLL_INTERVAL", "30"))
+BUS_HEARTBEAT_INTERVAL = int(
+    os.environ.get("RELAY_DRONES_BUS_HEARTBEAT_INTERVAL", "60")
+)

@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.relay-drones.bus-worker</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>/absolute/path/to/relay-drones/relay_drones/bus_worker.py</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/absolute/path/to/relay-drones</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+
+    <key>StandardOutPath</key>
+    <string>/absolute/path/to/relay-drones/logs/bus-worker.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/absolute/path/to/relay-drones/logs/bus-worker.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/Users/you</string>
+        <key>PATH</key>
+        <string>/Users/you/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+        <key>WORKER_ASK_TIMEOUT</key>
+        <string>600</string>
+        <!-- Keys are read from env or the Agent Memory Server's own config;
+             put DEEPSEEK_API_KEY / OPENROUTER_API_KEY in a sourced .env. -->
+    </dict>
+</dict>
+</plist>

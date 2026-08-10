@@ -17,7 +17,7 @@ A swarm of cheap LLM advisors that escalate to a Claude executor — running on 
                                                                          (gated)
 ```
 
-The cheap workers (`gpt-4o-mini` through OpenRouter, ~$0.0014/task) handle diagnosis and prose. When they spot something that needs *doing* — restart a stuck service, flush DNS, edit a config — they tag the response `{"actionable": true, ...}` and the worker shells out to `claude -p` to do it. The Claude call goes through your Max subscription instead of the API key because we strip `ANTHROPIC_API_KEY` from the subprocess env. **No per-token billing.**
+The cheap workers (DeepSeek V4 Flash natively via the DeepSeek API, with an OpenRouter fallback chain that still includes gpt-4o-mini as a paid safety net) handle diagnosis and prose. When they spot something that needs *doing* — restart a stuck service, flush DNS, edit a config — they tag the response `{"actionable": true, ...}` and the worker shells out to `claude -p` to do it. The Claude call goes through your Max subscription instead of the API key because we strip `ANTHROPIC_API_KEY` from the subprocess env. **No per-token billing.**
 
 ## Why this exists
 
@@ -121,10 +121,13 @@ relay-drones/
 │   ├── config.py             # env-var-driven config surface
 │   ├── queue.py              # 200-line SQLite task queue
 │   ├── worker.py             # the advisor + handoff trigger
+│   ├── bus_worker.py         # Agent Memory Bus responder (receive/answer handoffs)
+│   ├── bus_cli.py            # `relay-drones bus ...` commands
 │   ├── triage.py             # inbox → queue
 │   ├── reporter.py           # markdown digest
 │   ├── cli.py                # `relay-drones` CLI
 │   ├── lib/
+│   │   ├── agent_bus.py      # client for the local Agent Memory Server bus
 │   │   ├── openrouter.py     # cheap-LLM transport with fallback chain
 │   │   ├── claude_handoff.py # subprocess wrapper with the API-key strip
 │   │   ├── claim.py          # race-safe task claim for N workers
@@ -146,14 +149,16 @@ Everything is environment variables. See [`.env.example`](.env.example) for the 
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `OPENROUTER_API_KEY` | _required_ | Auth for the cheap advisor pool |
+| `DEEPSEEK_API_KEY` | _required_ | Auth for the primary advisor (native DeepSeek API) |
+| `RELAY_DRONES_DEEPSEEK_MODEL` | `deepseek-v4-flash` | Primary advisor model (the v4-flash-0731 checkpoint; the native API doesn't use the `-0731` suffix) |
+| `OPENROUTER_API_KEY` | _required for fallbacks_ | Auth for the OpenRouter fallback chain |
 | `RELAY_DRONES_DB` | `~/.local/share/relay-drones/queue.db` | Where the SQLite queue lives |
 | `RELAY_DRONES_MAX_CLAUDE_RUNS_PER_DAY` | `40` | Handoff budget per UTC day |
 | `RELAY_DRONES_MAX_HANDOFF_DEPTH` | `2` | Max chain depth before refusal |
 | `RELAY_DRONES_HANDOFF_MODEL` | `claude-sonnet-4-6` | Which Claude model runs actions |
 | `RELAY_DRONES_ACTION_ALLOWLIST` | _6 defaults_ | Comma-separated `action_kind` values allowed to escalate |
-| `RELAY_DRONES_OPENROUTER_PRIMARY` | `openai/gpt-4o-mini` | Primary advisor model |
-| `RELAY_DRONES_OPENROUTER_FALLBACKS` | _4 free models_ | Comma-separated fallback chain |
+| `RELAY_DRONES_OPENROUTER_PRIMARY` | `openai/gpt-4o-mini` | First OpenRouter fallback when DeepSeek is down or out of credit |
+| `RELAY_DRONES_OPENROUTER_FALLBACKS` | _4 free models_ | Comma-separated OpenRouter fallback chain |
 
 ## Design constraints
 

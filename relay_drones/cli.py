@@ -67,6 +67,19 @@ def cmd_budget(args) -> int:  # noqa: ARG001
     return 0
 
 
+def cmd_bus(args) -> int:
+    from relay_drones import bus_cli
+
+    argv = [args.bus_cmd]
+    if args.bus_cmd == "handoff":
+        argv += [args.target, args.title, args.context]
+        if args.priority:
+            argv += ["--priority", args.priority]
+        if args.approach:
+            argv += ["--approach", args.approach]
+    return bus_cli.main(argv)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="relay-drones")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -95,6 +108,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     b = sub.add_parser("budget", help="show today's claude-handoff budget")
     b.set_defaults(func=cmd_budget)
+
+    bus = sub.add_parser("bus", help="Agent Memory Bus integration")
+    bus.add_argument("bus_cmd", choices=("status", "register", "deregister", "handoff", "drain"))
+    bus.add_argument("target", nargs="?", help="handoff target (claude_code, openclaw, hermes)")
+    bus.add_argument("title", nargs="?")
+    bus.add_argument("context", nargs="?")
+    bus.add_argument("--priority", default="", choices=("low", "normal", "high", "critical"))
+    bus.add_argument("--approach", default="")
+    bus.set_defaults(func=cmd_bus)
 
     return p
 

@@ -38,6 +38,7 @@ from relay_drones.lib.openrouter import (
     ask_with_fallback as or_ask_fallback,
     OpenRouterError,
 )
+from relay_drones.lib.deepseek import ask as ds_ask, DeepSeekError
 
 
 def _read_target(task: dict) -> Optional[str]:
@@ -52,6 +53,34 @@ def _read_target(task: dict) -> Optional[str]:
         t = tags.get("target")
         return str(t) if t else None
     return None
+
+
+def _advisor_ask(model, prompt, *, timeout):
+    """Route one advisor call: `deepseek:<model>` → native DeepSeek, else OpenRouter."""
+    if isinstance(model, str) and model.startswith("deepseek:"):
+        return ds_ask(model.split(":", 1)[1], prompt, timeout=timeout)
+    return or_ask(model, prompt, timeout=timeout)
+
+
+def _advisor_ask_fallback(models, prompt, *, timeout):
+    """Try each model in order across providers; return the first success.
+
+    DeepSeek entries bill against the DeepSeek API key; OpenRouter slugs
+    fall back to the OpenRouter key when the primary is rate-limited or
+    out of credit.
+    """
+    if not models:
+        raise OpenRouterError("_advisor_ask_fallback called with empty models list")
+    last_err = None
+    for m in models:
+        try:
+            return _advisor_ask(m, prompt, timeout=timeout)
+        except (OpenRouterError, DeepSeekError) as e:
+            last_err = e
+            continue
+    raise OpenRouterError(
+        f"all {len(models)} advisor fallbacks failed; last error: {last_err}"
+    )
 
 
 def _handle_notify_human(
@@ -290,9 +319,9 @@ def run_one(role: str, role_cfg: dict) -> bool:
         if not model:
             raise OpenRouterError(f"role {role!r} has no 'model' configured")
         if isinstance(model, (list, tuple)):
-            ask_result = or_ask_fallback(list(model), prompt, timeout=ASK_TIMEOUT)
+            ask_result = _advisor_ask_fallback(list(model), prompt, timeout=ASK_TIMEOUT)
         else:
-            ask_result = or_ask(model, prompt, timeout=ASK_TIMEOUT)
+            ask_result = _advisor_ask(model, prompt, timeout=ASK_TIMEOUT)
 
         body, tail = _extract_handoff(ask_result["raw"])
         ask_result["raw"] = body
