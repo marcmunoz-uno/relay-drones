@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Reads the county-portal SOP replay's output and queues notes for anything
+  broken. The replay itself is a separate 05:00 cron entry in
+  county-portal-autoskill; this runs at 06:30 to give it time to finish.
+
+  Deliberately NOT RunAtLoad: the signals are daily, and firing on every
+  login would just churn the dedup state.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.relay-drones.ingestor-county-portal</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>{{PY}}</string>
+        <string>-m</string>
+        <string>relay_drones.ingestors.county_portal</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>{{REPO}}</string>
+
+    <key>RunAtLoad</key><false/>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key><integer>6</integer>
+        <key>Minute</key><integer>30</integer>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>{{REPO}}/logs/ingestor-county-portal.log</string>
+    <key>StandardErrorPath</key>
+    <string>{{REPO}}/logs/ingestor-county-portal.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>PYTHONPATH</key><string>{{REPO}}</string>
+        <key>PYTHONUNBUFFERED</key><string>1</string>
+
+        <!-- Override if the replay writes somewhere else. -->
+        <!-- <key>RELAY_DRONES_COUNTY_REPLAY_DIR</key><string>...</string> -->
+        <!-- <key>RELAY_DRONES_COUNTY_AUTOSKILL_ROOT</key><string>...</string> -->
+    </dict>
+</dict>
+</plist>
