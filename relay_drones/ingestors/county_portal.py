@@ -49,15 +49,24 @@ import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-try:  # packaged layout (relay-drones)
-    from relay_drones import attempted_fixes
-    from relay_drones.config import INBOX
-    from relay_drones.ingestors._lib import load_state, save_state, write_note
-except ImportError:  # live layout (~/agent-loop), where _lib does the sys.path work
+# Co-located layout FIRST, package second. The order matters: relay-drones is
+# usually pip-installed, so `relay_drones` is importable from anywhere --
+# including from inside a separate live deployment. Trying the package first
+# therefore hijacks the live tree and writes notes into the package's inbox,
+# where no triage daemon is watching and they are silently never processed.
+#
+# A bare `_lib` only resolves when this file is run as a script from its own
+# directory, which is exactly the live layout. Under `-m` it does not resolve
+# and we correctly fall through to the package.
+try:  # live layout (~/agent-loop/ingestors/, run as a script)
     from _lib import load_state, save_state, write_note  # type: ignore
 
     import attempted_fixes  # type: ignore
     from config import INBOX  # type: ignore
+except ImportError:  # packaged layout (relay-drones)
+    from relay_drones import attempted_fixes
+    from relay_drones.config import INBOX
+    from relay_drones.ingestors._lib import load_state, save_state, write_note
 
 INGESTOR = "county_portal"
 
