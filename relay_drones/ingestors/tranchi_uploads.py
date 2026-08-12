@@ -85,6 +85,14 @@ LOG_DIR = Path(
 ON_MARKET_MIN = int(os.environ.get("RELAY_DRONES_ON_MARKET_MIN", "1"))
 OFF_MARKET_STALE_DAYS = int(os.environ.get("RELAY_DRONES_OFF_MARKET_STALE_DAYS", "3"))
 
+# Hours without a single new row before intake counts as stalled.
+#
+# A per-day COUNT cannot see this. Ingest that dies at 07:00 still leaves a
+# healthy-looking few thousand rows dated today, so the daily check stays
+# quiet while nothing has arrived for hours. Recency is a separate question
+# from volume and needs its own probe.
+INGEST_STALL_HOURS = int(os.environ.get("RELAY_DRONES_INGEST_STALL_HOURS", "6"))
+
 # The upload contract's photo floor. Lowered 5 -> 1 on 2026-06-29; any
 # pipeline still filtering above this is discarding qualifying properties.
 PHOTO_FLOOR = int(os.environ.get("RELAY_DRONES_PHOTO_FLOOR", "1"))
@@ -158,7 +166,10 @@ def db_snapshot(today: date) -> dict | None:
         print(f"[{INGESTOR}] database unreachable ({type(e).__name__}) — skipping database signals")
         return None
 
-    snap: dict = {"on_market_today": 0, "off_market_recent": 0, "qc": [], "reachable": True}
+    snap: dict = {
+        "on_market_today": 0, "off_market_recent": 0, "qc": [],
+        "on_market_age_hours": None, "reachable": True,
+    }
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -166,6 +177,15 @@ def db_snapshot(today: date) -> dict | None:
                 (today.isoformat(),),
             )
             snap["on_market_today"] = int(cur.fetchone()[0])
+
+            # Recency, asked of the server so a clock skew between this host
+            # and TiDB cannot manufacture or mask a stall.
+            cur.execute(
+                "SELECT TIMESTAMPDIFF(SECOND, MAX(createdAt), NOW())/3600.0 "
+                "FROM on_market_properties WHERE createdAt >= DATE_SUB(NOW(), INTERVAL 30 DAY)"
+            )
+            age = cur.fetchone()[0]
+            snap["on_market_age_hours"] = float(age) if age is not None else None
 
             cur.execute(
                 "SELECT COUNT(*) FROM off_market_properties "
@@ -318,6 +338,7 @@ def detect_signals(today: date | None = None, snap: dict | None = None) -> list[
                     "`tail_log`. **Do not** trigger uploads or edit the pipeline — "
                     "propose the fix and use `notify_human`."
                 ),
+                "predicate": {"kind": "log_uploaded_min", "pipeline": name, "min": 1},
             })
 
         # A pipeline enforcing a stricter photo floor than the contract.
@@ -343,6 +364,9 @@ def detect_signals(today: date | None = None, snap: dict | None = None) -> list[
                     "Read-only: `config_inspect`. Propose the constant change via "
                     "`config_edit_proposed`; do not edit the pipeline directly."
                 ),
+                "predicate": {
+                    "kind": "log_photo_floor_max", "pipeline": name, "max": PHOTO_FLOOR,
+                },
             })
 
     # ---- production ground truth ------------------------------------------
@@ -371,6 +395,41 @@ def detect_signals(today: date | None = None, snap: dict | None = None) -> list[
                     "`on_market_properties` is what the site reads.\n\n"
                     "Read-only diagnosis. Do not re-run uploads."
                 ),
+                "predicate": {
+                    "kind": "row_count_today_min", "table": "on_market_properties",
+                    "min": max(ON_MARKET_MIN, 1),
+                },
+            })
+
+        # Volume and recency are different questions. A pipeline that dies
+        # mid-morning leaves today's count looking healthy for the rest of
+        # the day, so this must not be folded into the count check above.
+        age = db.get("on_market_age_hours")
+        if age is not None and age >= INGEST_STALL_HOURS:
+            signals.append({
+                "kind": "ingest_stalled",
+                "seen_key": f"stalled:{day}",
+                "target": "tranchi-upload:ingest-stalled",
+                "priority": 1,
+                "title": f"On-market ingest has produced nothing for {age:.1f}h",
+                "body": (
+                    f"The newest row in `on_market_properties` is **{age:.1f} hours old** "
+                    f"(threshold {INGEST_STALL_HOURS}h), while today's row count is "
+                    f"**{db['on_market_today']}**.\n\n"
+                    "Both facts are true at once, and that combination is the point: a "
+                    "healthy-looking daily total says nothing about whether rows are still "
+                    "arriving. Ingest stopped part-way through the day.\n\n"
+                    "Check `MAX(updatedAt)` before concluding the whole pipeline is down — "
+                    "if updates are recent then QC and the sweeper are alive and this is an "
+                    "ingest-side stall specifically. Saying 'the pipeline is stalled' when "
+                    "only intake has stopped overstates it.\n\n"
+                    "Read-only diagnosis. Do not re-run intake — a partial re-run can "
+                    "double-insert."
+                ),
+                "predicate": {
+                    "kind": "max_age_below", "table": "on_market_properties",
+                    "column": "createdAt", "hours": INGEST_STALL_HOURS,
+                },
             })
 
         if db["off_market_recent"] == 0:
@@ -391,6 +450,10 @@ def detect_signals(today: date | None = None, snap: dict | None = None) -> list[
                     "API accepted the payloads. Read-only diagnosis; use `notify_human` "
                     "with the finding rather than attempting a backfill."
                 ),
+                "predicate": {
+                    "kind": "row_count_min", "table": "off_market_properties",
+                    "window_days": OFF_MARKET_STALE_DAYS, "min": 1,
+                },
             })
 
         # Landed, but not visible.
@@ -418,6 +481,103 @@ def detect_signals(today: date | None = None, snap: dict | None = None) -> list[
 
     signals.sort(key=lambda s: s["priority"])
     return signals
+
+
+# --------------------------------------------------------------------------
+# predicate evaluation — the oracle a patching agent cannot fake
+# --------------------------------------------------------------------------
+
+# Identifiers are interpolated into SQL, so they are whitelisted rather than
+# quoted. Predicates round-trip through JSON on disk and are read back by a
+# fix loop, which means an agent could in principle author one; treat the
+# identifier space as untrusted and closed.
+_PRED_TABLES = {"on_market_properties", "off_market_properties", "property_uploads"}
+_PRED_COLUMNS = {"createdAt", "updatedAt", "created_at", "updated_at"}
+
+
+def evaluate_predicate(pred: dict, today: date | None = None) -> bool | None:
+    """Is the condition this signal complained about now satisfied?
+
+    True  — resolved; the fix loop can stop.
+    False — still broken; the fix loop should try again.
+    None  — undeterminable (database down, log missing, unknown predicate).
+
+    None must never be read as success. A loop that treats "can't tell" as
+    "fixed" closes itself on the first outage of its own oracle.
+    """
+    today = today or date.today()
+    kind = pred.get("kind")
+
+    if kind in ("log_uploaded_min", "log_photo_floor_max"):
+        match = next((p for p in PIPELINES if p["name"] == pred.get("pipeline")), None)
+        if match is None:
+            return None
+        snap = log_snapshot(match)
+        if not snap["exists"]:
+            return None
+        if kind == "log_uploaded_min":
+            if snap["uploaded"] is None:
+                return None
+            return snap["uploaded"] >= int(pred.get("min", 1))
+        if snap["photo_floor"] is None:
+            return None
+        return snap["photo_floor"] <= int(pred.get("max", PHOTO_FLOOR))
+
+    table = pred.get("table")
+    if table not in _PRED_TABLES:
+        return None
+
+    try:
+        import pymysql
+    except ImportError:
+        return None
+
+    env = _load_env(TIDB_ENV)
+    if not all(env.get(k) for k in
+               ("TIDB_HOST", "TIDB_PORT", "TIDB_USER", "TIDB_PASSWORD", "TIDB_DATABASE")):
+        return None
+    try:
+        conn = pymysql.connect(
+            host=env["TIDB_HOST"], port=int(env["TIDB_PORT"]),
+            user=env["TIDB_USER"], password=env["TIDB_PASSWORD"],
+            database=env["TIDB_DATABASE"], ssl={"ssl": {}}, connect_timeout=20,
+        )
+    except Exception:
+        return None
+
+    try:
+        with conn.cursor() as cur:
+            if kind == "row_count_today_min":
+                cur.execute(
+                    f"SELECT COUNT(*) FROM `{table}` WHERE DATE(createdAt) = %s",
+                    (today.isoformat(),),
+                )
+                return int(cur.fetchone()[0]) >= int(pred.get("min", 1))
+
+            if kind == "row_count_min":
+                cur.execute(
+                    f"SELECT COUNT(*) FROM `{table}` "
+                    "WHERE createdAt >= DATE_SUB(NOW(), INTERVAL %s DAY)",
+                    (int(pred.get("window_days", 1)),),
+                )
+                return int(cur.fetchone()[0]) >= int(pred.get("min", 1))
+
+            if kind == "max_age_below":
+                col = pred.get("column")
+                if col not in _PRED_COLUMNS:
+                    return None
+                cur.execute(
+                    f"SELECT TIMESTAMPDIFF(SECOND, MAX(`{col}`), NOW())/3600.0 "
+                    f"FROM `{table}` WHERE `{col}` >= DATE_SUB(NOW(), INTERVAL 30 DAY)"
+                )
+                age = cur.fetchone()[0]
+                return None if age is None else float(age) < float(pred.get("hours", 6))
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+    return None
 
 
 # --------------------------------------------------------------------------

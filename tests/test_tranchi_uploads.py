@@ -260,3 +260,95 @@ def test_timestamp_prefixed_log_reads_the_newest_line_not_the_oldest(tu, tmp_pat
     )
     got = tu.log_snapshot(tu.PIPELINES[1])
     assert got["last_date"] == "2026-08-11"
+
+
+# ------------------------------------------------------- ingest recency
+
+def test_ingest_stall_detected_despite_healthy_daily_count(tu):
+    """The blind spot that motivated this check.
+
+    Ingest that dies mid-morning leaves a large, healthy-looking row count
+    dated today. Volume says fine; recency says dead. Both are true and only
+    recency is actionable.
+    """
+    d = db(on_today=2495)
+    d["on_market_age_hours"] = 17.3
+    sigs = tu.detect_signals(DAY, snap([pipeline()], d))
+    assert "ingest_stalled" in kinds(sigs)
+    assert "no_new_on_market" not in kinds(sigs)
+
+
+def test_fresh_ingest_is_silent(tu):
+    d = db(on_today=2495)
+    d["on_market_age_hours"] = 0.4
+    assert kinds(tu.detect_signals(DAY, snap([pipeline()], d))) == []
+
+
+def test_unknown_ingest_age_does_not_fire(tu):
+    """No timestamp is not evidence of a stall."""
+    d = db(on_today=2495)
+    d["on_market_age_hours"] = None
+    assert "ingest_stalled" not in kinds(tu.detect_signals(DAY, snap([pipeline()], d)))
+
+
+# ----------------------------------------------------------- predicates
+
+def test_db_signals_carry_a_predicate(tu):
+    d = db(on_today=0, off_recent=0, qc=[])
+    d["on_market_age_hours"] = 20.0
+    for sig in tu.detect_signals(DAY, snap([pipeline()], d)):
+        if sig["kind"] in ("no_new_on_market", "no_new_off_market", "ingest_stalled"):
+            assert "predicate" in sig, sig["kind"]
+
+
+def test_log_signals_carry_a_predicate(tu):
+    s = snap([pipeline(selected=21, uploaded=0, failed=0, photo_floor=5, skipped=29)], db())
+    for sig in tu.detect_signals(DAY, s):
+        if sig["kind"] in ("silent_noop", "stale_photo_gate"):
+            assert "predicate" in sig, sig["kind"]
+
+
+def test_predicate_rejects_tables_outside_the_whitelist(tu):
+    """Predicates round-trip through JSON, so identifiers are untrusted."""
+    assert tu.evaluate_predicate({"kind": "row_count_min", "table": "users; DROP"}) is None
+    assert tu.evaluate_predicate({"kind": "row_count_min", "table": "cash_buyer_pool"}) is None
+
+
+def test_predicate_rejects_columns_outside_the_whitelist(tu):
+    bad = {"kind": "max_age_below", "table": "on_market_properties", "column": "x`; --"}
+    assert tu.evaluate_predicate(bad) is None
+
+
+def test_unknown_predicate_kind_is_undeterminable_not_success(tu):
+    assert tu.evaluate_predicate({"kind": "nonsense"}) is None
+
+
+def test_log_predicate_resolves_from_the_log(tu, tmp_path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "motivated_seller_pipeline.log").write_text(
+        "Date: 2026-08-11\nSelected for upload: 21\n"
+        "Skipped (< 1 photos): 2\nUploaded: 21 | Failed: 0\n"
+    )
+    assert tu.evaluate_predicate(
+        {"kind": "log_uploaded_min", "pipeline": "motivated_seller", "min": 1}) is True
+    assert tu.evaluate_predicate(
+        {"kind": "log_photo_floor_max", "pipeline": "motivated_seller", "max": 1}) is True
+
+
+def test_log_predicate_still_false_while_broken(tu, tmp_path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "motivated_seller_pipeline.log").write_text(
+        "Date: 2026-08-11\nSelected for upload: 21\n"
+        "Skipped (< 5 photos): 29\nUploaded: 0 | Failed: 0\n"
+    )
+    assert tu.evaluate_predicate(
+        {"kind": "log_uploaded_min", "pipeline": "motivated_seller", "min": 1}) is False
+    assert tu.evaluate_predicate(
+        {"kind": "log_photo_floor_max", "pipeline": "motivated_seller", "max": 1}) is False
+
+
+def test_missing_log_is_undeterminable(tu):
+    assert tu.evaluate_predicate(
+        {"kind": "log_uploaded_min", "pipeline": "motivated_seller"}) is None
