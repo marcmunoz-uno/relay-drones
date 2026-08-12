@@ -85,6 +85,11 @@ LOG_DIR = Path(
 ON_MARKET_MIN = int(os.environ.get("RELAY_DRONES_ON_MARKET_MIN", "1"))
 OFF_MARKET_STALE_DAYS = int(os.environ.get("RELAY_DRONES_OFF_MARKET_STALE_DAYS", "3"))
 
+# Days without a new row in a given dealCategory before it counts as dead.
+# Categories are fed by independent pipelines, so this is asked per category:
+# tax_lien arriving daily otherwise masks lis_pendens having stopped in May.
+CATEGORY_STALE_DAYS = int(os.environ.get("RELAY_DRONES_CATEGORY_STALE_DAYS", "7"))
+
 # Hours without a single new row before intake counts as stalled.
 #
 # A per-day COUNT cannot see this. Ingest that dies at 07:00 still leaves a
@@ -167,7 +172,7 @@ def db_snapshot(today: date) -> dict | None:
         return None
 
     snap: dict = {
-        "on_market_today": 0, "off_market_recent": 0, "qc": [],
+        "on_market_today": 0, "category_age_days": {}, "qc": [],
         "on_market_age_hours": None, "reachable": True,
     }
     try:
@@ -187,12 +192,18 @@ def db_snapshot(today: date) -> dict | None:
             age = cur.fetchone()[0]
             snap["on_market_age_hours"] = float(age) if age is not None else None
 
+            # `off_market_properties` is a dead legacy table (0 rows, ever).
+            # Off-market deal flow lives in on_market_properties keyed by
+            # dealCategory, so freshness has to be asked per category --
+            # a healthy site-wide total hides a category that died weeks ago.
+            # At most a handful of groups, so this stays a bounded read.
             cur.execute(
-                "SELECT COUNT(*) FROM off_market_properties "
-                "WHERE createdAt >= DATE_SUB(%s, INTERVAL %s DAY)",
-                (today.isoformat(), OFF_MARKET_STALE_DAYS),
+                "SELECT dealCategory, DATEDIFF(NOW(), MAX(createdAt)) "
+                "FROM on_market_properties GROUP BY dealCategory"
             )
-            snap["off_market_recent"] = int(cur.fetchone()[0])
+            snap["category_age_days"] = {
+                str(c): int(d) for c, d in cur.fetchall() if d is not None
+            }
 
             # Small grouped aggregate: at most a handful of (status, flag) pairs.
             cur.execute(
@@ -432,27 +443,35 @@ def detect_signals(today: date | None = None, snap: dict | None = None) -> list[
                 },
             })
 
-        if db["off_market_recent"] == 0:
+        # Per-category freshness. Site-wide totals are dominated by whichever
+        # category is healthiest, so a dead one is invisible in aggregate --
+        # tax_lien arriving daily masks lis_pendens having stopped in May.
+        for cat, age_days in sorted((db.get("category_age_days") or {}).items()):
+            if age_days < CATEGORY_STALE_DAYS:
+                continue
             signals.append({
-                "kind": "no_new_off_market",
-                "seen_key": f"nooffmarket:{day}",
-                "target": "tranchi-upload:no-new-off-market",
-                "priority": 1,
-                "title": f"No off-market properties in {OFF_MARKET_STALE_DAYS} days",
+                "kind": "stale_category",
+                "seen_key": f"stalecat:{cat}:{day}",
+                "target": f"tranchi-upload:stale-category:{cat}",
+                "priority": 1 if age_days >= CATEGORY_STALE_DAYS * 3 else 2,
+                "title": f"No new '{cat}' deals in {age_days} days",
                 "body": (
-                    f"`off_market_properties` has gained **0** rows in the last "
-                    f"{OFF_MARKET_STALE_DAYS} days.\n\n"
-                    "Off-market is the destination for the probate, land-bank, and "
-                    "lis-pendens deal flow. If the motivated-seller pipeline is also "
-                    "reporting uploads with no failures, then it believes it is shipping "
-                    "and production disagrees — trust production.\n\n"
-                    "Confirm which table the uploader actually writes to and whether the "
-                    "API accepted the payloads. Read-only diagnosis; use `notify_human` "
-                    "with the finding rather than attempting a backfill."
+                    f"The newest `{cat}` row in `on_market_properties` is "
+                    f"**{age_days} days old** (threshold {CATEGORY_STALE_DAYS}).\n\n"
+                    "Deal categories each have their own pipeline, so one going quiet "
+                    "does not move the site-wide totals — a healthy overall row count "
+                    "can sit on top of a category that stopped weeks ago.\n\n"
+                    "Work backwards: does the source file for this category still get "
+                    "refreshed, does its scraper still return rows, and does the upload "
+                    "API accept them or skip them as duplicates? An upload reporting "
+                    "`imported=0, skipped=N` means the addresses were already in the "
+                    "database — which points upstream at a stale source, not at the "
+                    "uploader.\n\n"
+                    "Read-only diagnosis. Do not backfill."
                 ),
                 "predicate": {
-                    "kind": "row_count_min", "table": "off_market_properties",
-                    "window_days": OFF_MARKET_STALE_DAYS, "min": 1,
+                    "kind": "category_max_age_below", "category": cat,
+                    "days": CATEGORY_STALE_DAYS,
                 },
             })
 
@@ -495,6 +514,26 @@ _PRED_TABLES = {"on_market_properties", "off_market_properties", "property_uploa
 _PRED_COLUMNS = {"createdAt", "updatedAt", "created_at", "updated_at"}
 
 
+def _pred_connect():
+    """Connection for predicate evaluation, or None if unavailable."""
+    try:
+        import pymysql
+    except ImportError:
+        return None
+    env = _load_env(TIDB_ENV)
+    if not all(env.get(k) for k in
+               ("TIDB_HOST", "TIDB_PORT", "TIDB_USER", "TIDB_PASSWORD", "TIDB_DATABASE")):
+        return None
+    try:
+        return pymysql.connect(
+            host=env["TIDB_HOST"], port=int(env["TIDB_PORT"]),
+            user=env["TIDB_USER"], password=env["TIDB_PASSWORD"],
+            database=env["TIDB_DATABASE"], ssl={"ssl": {}}, connect_timeout=20,
+        )
+    except Exception:
+        return None
+
+
 def evaluate_predicate(pred: dict, today: date | None = None) -> bool | None:
     """Is the condition this signal complained about now satisfied?
 
@@ -523,26 +562,34 @@ def evaluate_predicate(pred: dict, today: date | None = None) -> bool | None:
             return None
         return snap["photo_floor"] <= int(pred.get("max", PHOTO_FLOOR))
 
+    if kind == "category_max_age_below":
+        cat = pred.get("category")
+        if not isinstance(cat, str):
+            return None
+        conn = _pred_connect()
+        if conn is None:
+            return None
+        try:
+            with conn.cursor() as cur:
+                # dealCategory is bound as a parameter, never interpolated.
+                cur.execute(
+                    "SELECT DATEDIFF(NOW(), MAX(createdAt)) FROM on_market_properties "
+                    "WHERE dealCategory = %s",
+                    (cat,),
+                )
+                age = cur.fetchone()[0]
+                return None if age is None else int(age) < int(pred.get("days", 7))
+        except Exception:
+            return None
+        finally:
+            conn.close()
+
     table = pred.get("table")
     if table not in _PRED_TABLES:
         return None
 
-    try:
-        import pymysql
-    except ImportError:
-        return None
-
-    env = _load_env(TIDB_ENV)
-    if not all(env.get(k) for k in
-               ("TIDB_HOST", "TIDB_PORT", "TIDB_USER", "TIDB_PASSWORD", "TIDB_DATABASE")):
-        return None
-    try:
-        conn = pymysql.connect(
-            host=env["TIDB_HOST"], port=int(env["TIDB_PORT"]),
-            user=env["TIDB_USER"], password=env["TIDB_PASSWORD"],
-            database=env["TIDB_DATABASE"], ssl={"ssl": {}}, connect_timeout=20,
-        )
-    except Exception:
+    conn = _pred_connect()
+    if conn is None:
         return None
 
     try:

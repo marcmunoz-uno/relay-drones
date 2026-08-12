@@ -41,9 +41,10 @@ def pipeline(name="motivated_seller", label="motivated-seller", exists=True,
     }
 
 
-def db(on_today=100, off_recent=5, qc=None, reachable=True):
+def db(on_today=100, cat_ages=None, qc=None, reachable=True):
     return {
-        "on_market_today": on_today, "off_market_recent": off_recent,
+        "on_market_today": on_today,
+        "category_age_days": {"tax_lien": 0} if cat_ages is None else cat_ages,
         "qc": qc if qc is not None else [("full_access_only", 1, on_today)],
         "reachable": reachable,
     }
@@ -142,10 +143,36 @@ def test_healthy_on_market_is_silent(tu):
     assert "no_new_on_market" not in kinds(tu.detect_signals(DAY, s))
 
 
-def test_no_new_off_market_detected(tu):
-    s = snap([pipeline()], db(off_recent=0))
+def test_stale_category_detected(tu):
+    """A dead category is invisible in site-wide totals, so it is asked about
+    per category: tax_lien arriving daily otherwise masks lis_pendens having
+    stopped months ago."""
+    s = snap([pipeline()], db(on_today=2495,
+                              cat_ages={"tax_lien": 0, "lis_pendens": 85}))
     sigs = tu.detect_signals(DAY, s)
-    assert "no_new_off_market" in kinds(sigs)
+    assert "stale_category" in kinds(sigs)
+    sig = next(x for x in sigs if x["kind"] == "stale_category")
+    assert "lis_pendens" in sig["title"] and "85" in sig["title"]
+    assert sig["predicate"]["category"] == "lis_pendens"
+
+
+def test_fresh_categories_are_silent(tu):
+    s = snap([pipeline()], db(cat_ages={"tax_lien": 0, "foreclosure_auction": 1}))
+    assert "stale_category" not in kinds(tu.detect_signals(DAY, s))
+
+
+def test_long_dead_category_outranks_a_recently_stale_one(tu):
+    s = snap([pipeline()], db(cat_ages={"probate": 8, "lis_pendens": 85}))
+    sigs = [x for x in tu.detect_signals(DAY, s) if x["kind"] == "stale_category"]
+    by_cat = {x["predicate"]["category"]: x["priority"] for x in sigs}
+    assert by_cat["lis_pendens"] < by_cat["probate"]
+
+
+def test_each_stale_category_gets_its_own_target(tu):
+    """One dedup key per category, so fixing one does not silence the others."""
+    s = snap([pipeline()], db(cat_ages={"probate": 20, "land_bank": 30}))
+    sigs = [x for x in tu.detect_signals(DAY, s) if x["kind"] == "stale_category"]
+    assert len({x["target"] for x in sigs}) == 2
 
 
 def test_on_market_note_cites_pipeline_claims(tu):
@@ -185,7 +212,7 @@ def test_all_visible_is_silent(tu):
 
 def test_signals_sorted_by_priority(tu):
     s = snap([pipeline(selected=21, uploaded=0, failed=0, photo_floor=5, skipped=29)],
-             db(on_today=0, off_recent=0, qc=[]))
+             db(on_today=0, cat_ages={"lis_pendens": 85}, qc=[]))
     p = [x["priority"] for x in tu.detect_signals(DAY, s)]
     assert p == sorted(p)
 
@@ -200,7 +227,7 @@ def test_targets_omit_the_date_for_attempted_fixes_dedup(tu):
 def test_notes_never_embed_credentials(tu, tmp_path):
     """Notes carry counts and table names; never the contents of tidb.env."""
     (tmp_path / "tidb.env").write_text("TIDB_PASSWORD=hunter2\nTIDB_USER=secretuser\n")
-    s = snap([pipeline(selected=21, uploaded=0, failed=0)], db(on_today=0, off_recent=0, qc=[]))
+    s = snap([pipeline(selected=21, uploaded=0, failed=0)], db(on_today=0, cat_ages={"lis_pendens": 85}, qc=[]))
     for sig in tu.detect_signals(DAY, s):
         assert "hunter2" not in sig["body"]
         assert "secretuser" not in sig["body"]
@@ -294,10 +321,10 @@ def test_unknown_ingest_age_does_not_fire(tu):
 # ----------------------------------------------------------- predicates
 
 def test_db_signals_carry_a_predicate(tu):
-    d = db(on_today=0, off_recent=0, qc=[])
+    d = db(on_today=0, cat_ages={"lis_pendens": 85}, qc=[])
     d["on_market_age_hours"] = 20.0
     for sig in tu.detect_signals(DAY, snap([pipeline()], d)):
-        if sig["kind"] in ("no_new_on_market", "no_new_off_market", "ingest_stalled"):
+        if sig["kind"] in ("no_new_on_market", "stale_category", "ingest_stalled"):
             assert "predicate" in sig, sig["kind"]
 
 
