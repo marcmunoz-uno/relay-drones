@@ -1,0 +1,10 @@
+[Unit]
+Description=relay-drones county_ingest_watch ingestor (internet-agents-api pipeline health)
+
+[Service]
+Type=oneshot
+WorkingDirectory={{REPO}}
+EnvironmentFile=-%h/.config/relay-drones/env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH={{REPO}}
+ExecStart={{PY}} -m relay_drones.ingestors.county_ingest_watch

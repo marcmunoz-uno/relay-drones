@@ -1,0 +1,10 @@
+[Unit]
+Description=Run scraper_monitor every 30 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=30min
+Unit=relay-drones-scraper-monitor.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=relay-drones systemd_watch ingestor (failed user units -> repair loop)
+
+[Service]
+Type=oneshot
+WorkingDirectory={{REPO}}
+EnvironmentFile=-%h/.config/relay-drones/env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH={{REPO}}
+ExecStart={{PY}} -m relay_drones.ingestors.systemd_watch

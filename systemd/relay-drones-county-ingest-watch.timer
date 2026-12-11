@@ -1,0 +1,10 @@
+[Unit]
+Description=Run county_ingest_watch every 30 minutes
+
+[Timer]
+OnBootSec=6min
+OnUnitActiveSec=30min
+Unit=relay-drones-county-ingest-watch.service
+
+[Install]
+WantedBy=timers.target

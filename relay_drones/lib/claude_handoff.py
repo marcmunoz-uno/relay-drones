@@ -69,6 +69,10 @@ ACTION_KIND_TOOLS: dict[str, str] = {
     "service_health": "Bash(curl:*) Bash(ping:*) Bash(systemctl:status*) Bash(launchctl:list*) Bash(launchctl:print*)",
     "cron_disable": "Read Edit Bash(launchctl:bootout*) Bash(launchctl:disable*)",
     "restart_launchagent": "Bash(launchctl:*)",
+    # Linux analog of restart_launchagent. systemctl is all-or-nothing at
+    # this granularity (the pattern grammar can't encode "--user restart"
+    # without spaces); on a rootless box --system ops fail on their own.
+    "restart_user_service": "Bash(systemctl:*) Bash(journalctl:*)",
     "config_edit_proposed": "Read Glob Grep Write(**/*.proposed)",
     # pr_open is the broadest by design — Claude needs to edit, commit, push.
     # The approval gate is the draft-PR review flow, not the tool surface.

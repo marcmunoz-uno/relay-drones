@@ -34,6 +34,10 @@ def write_note(
     INBOX.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     path = INBOX / f"{stamp}__{source}__{_slug(title)}.md"
+    n = 1
+    while path.exists():  # same-second duplicate titles must not overwrite
+        n += 1
+        path = INBOX / f"{stamp}__{source}__{_slug(title)}-{n}.md"
     fm = {"priority": priority, "task_type": task_type, "source": source}
     if extra_frontmatter:
         fm.update(extra_frontmatter)

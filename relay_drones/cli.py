@@ -3,6 +3,7 @@
 Installed as the `relay-drones` console script (see pyproject.toml).
 
     relay-drones drop "<title>" "<body>"        # write an inbox note
+    relay-drones receive --title T [opts] <body  # inbox note from a remote agent (stdin)
     relay-drones triage                          # drain inbox into queue
     relay-drones worker <role> [--once|--no-loop]
     relay-drones report [--since 6h]
@@ -24,6 +25,20 @@ def cmd_drop(args) -> int:
     path = write_note(args.title, args.body, priority=args.priority, source="cli")
     print(path)
     return 0
+
+
+def cmd_receive(args) -> int:
+    from relay_drones import receive
+
+    argv = ["--title", args.title, "--source", args.source,
+            "--priority", str(args.priority)]
+    if args.cooldown_hours is not None:
+        argv += ["--cooldown-hours", str(args.cooldown_hours)]
+    if args.target:
+        argv += ["--target", args.target]
+    if args.no_playbook:
+        argv.append("--no-playbook")
+    return receive.main(argv)
 
 
 def cmd_triage(args) -> int:  # noqa: ARG001
@@ -89,6 +104,18 @@ def build_parser() -> argparse.ArgumentParser:
     drop.add_argument("body")
     drop.add_argument("--priority", type=int, default=3)
     drop.set_defaults(func=cmd_drop)
+
+    rcv = sub.add_parser("receive",
+                         help="inbox note from a remote agent's pushed signal (stdin = body)")
+    rcv.add_argument("--title", required=True)
+    rcv.add_argument("--source", default="hermes")
+    rcv.add_argument("--target", default="",
+                     help="dedup/cooldown key, e.g. tranchi-deal-intake")
+    rcv.add_argument("--priority", type=int, default=2)
+    rcv.add_argument("--cooldown-hours", type=float, default=None,
+                     help="default: 6h or RELAY_DRONES_RECEIVE_COOLDOWN_H")
+    rcv.add_argument("--no-playbook", action="store_true")
+    rcv.set_defaults(func=cmd_receive)
 
     t = sub.add_parser("triage", help="drain inbox/*.md into the task queue")
     t.set_defaults(func=cmd_triage)

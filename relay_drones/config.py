@@ -131,6 +131,7 @@ CLAUDE_HANDOFF_TIMEOUT = int(
 # Override with RELAY_DRONES_ACTION_ALLOWLIST=comma,separated,list
 _DEFAULT_ALLOWLIST = (
     "restart_launchagent,"
+    "restart_user_service,"   # Linux analog: systemctl --user restart
     "tail_log,"
     "dns_repair,"
     "cron_disable,"
